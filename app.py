@@ -13,9 +13,8 @@ import yfinance as yf
 import factsheet_export as fx
 from asset_store import AssetStore
 from factsheet_export import (OVERLAY_PROXIES, RF, normalize_index, render_factsheet_section)
-from factsheet_export import line_meta as _line_meta_hard
-from portfolio_builder import (add_asset_ui, init_alloc_state, render_alloc_editor,
-                               sync_alloc)
+from portfolio_builder import (add_asset_ui, fetch_asset_name, init_alloc_state,
+                               is_placeholder_name, render_alloc_editor, sync_alloc)
 
 st.set_page_config(page_title="Portfolio vs Benchmark", page_icon="📊", layout="wide")
 
@@ -141,6 +140,21 @@ ALLOCATION_DEFAULT = {
     "0P0000WHLW.F": 0.08,
 }
 
+# Catalogue des composantes de benchmark proposées dans l'interface
+BENCHMARK_CATALOG = {
+    "^GSPC": {"nom": "S&P 500", "classe": "Actions", "zone": "Amerique du Nord"},
+    "SPY": {"nom": "S&P 500 (ETF SPY)", "classe": "Actions", "zone": "Amerique du Nord"},
+    "^FCHI": {"nom": "CAC 40", "classe": "Actions", "zone": "Europe"},
+    "^GDAXI": {"nom": "DAX", "classe": "Actions", "zone": "Europe"},
+    "^STOXX50E": {"nom": "Euro Stoxx 50", "classe": "Actions", "zone": "Europe"},
+    "IEV": {"nom": "MSCI Europe (ETF IEV)", "classe": "Actions", "zone": "Europe"},
+    "EEM": {"nom": "Actions émergentes (ETF EEM)", "classe": "Actions", "zone": "Marches emergents"},
+    "TLT": {"nom": "Oblig. d'État US 20 ans+ (ETF TLT)", "classe": "Credit & Obligations",
+            "zone": "Amerique du Nord"},
+    "VNQ": {"nom": "Immobilier coté US (ETF VNQ)", "classe": "Immobilier", "zone": "Amerique du Nord"},
+}
+
+# Allocation par défaut (fractions) : total 95 %, le solde de 5 % reste en liquidités
 BENCHMARK_WEIGHTS = {"IEV": 0.35, "SPY": 0.20, "TLT": 0.25, "VNQ": 0.10, "EEM": 0.05}
 
 TICKER_NAMES_HARD = {
@@ -584,8 +598,13 @@ def load_fx():
 
 def load_benchmark_prices():
     """Cours des composantes du benchmark. Retourne (DataFrame, poids effectifs, échecs)."""
+    alloc = {t: w / 100 for t, w in st.session_state["bench_alloc"].items() if w > 0}
+    if not alloc:
+        alerts.warning("⚠️ Benchmark vide : les poids par défaut sont utilisés.")
+        alloc = dict(BENCHMARK_WEIGHTS)
+    target = min(sum(alloc.values()), 1.0)  # pas de levier
     series, failed = {}, []
-    for tk in BENCHMARK_WEIGHTS:
+    for tk in alloc:
         s, _ = get_series(tk)
         if s is None or len(s) < MIN_OBS:
             failed.append(tk)
@@ -594,8 +613,8 @@ def load_benchmark_prices():
     if not series:
         return pd.DataFrame(), {}, failed
     px = pd.concat(series, axis=1).sort_index()
-    w = pd.Series({k: BENCHMARK_WEIGHTS[k] for k in px.columns})
-    w = w * (sum(BENCHMARK_WEIGHTS.values()) / w.sum())
+    w = pd.Series({k: alloc[k] for k in px.columns})
+    w = w * (target / w.sum())
     return px, w.to_dict(), failed
 
 
@@ -610,14 +629,24 @@ def get_asset_store(_ps):
 
 asset_store = get_asset_store(store)
 ASSETS = asset_store.all_assets()
-ticker_names = {**TICKER_NAMES_HARD, **{s: a["name"] for s, a in ASSETS.items() if a["name"]}}
-TICKER_NAMES_ALL = {**ticker_names, **{t: m["name"] for t, m in OVERLAY_PROXIES.items()}}
 init_alloc_state({t: round(w * 100, 2) for t, w in ALLOCATION_DEFAULT.items()}, TICKER_NAMES_HARD)
 
 _EU_SFX = {".PA", ".DE", ".AS", ".MI", ".MC", ".BR", ".LS", ".HE", ".F", ".SW", ".L", ".VI", ".CO", ".ST", ".OL"}
 _CCY_SFX = {".SW": "CHF", ".L": "GBP", ".CO": "DKK", ".ST": "SEK", ".OL": "NOK"}
 _KIND = {"Equity": "Direct", "ETF": "Overlay", "Fund": "Fonds", "Bond": "Direct"}
 _CLS = {"Equity": "Actions", "ETF": "Actions", "Fund": "Alternatif", "Bond": "Credit & Obligations"}
+# Mots-clés testés dans l'ordre : la première catégorie trouvée l'emporte
+_FC_KEYWORDS = (
+    ("Credit & Obligations", ("oblig", "bond", "credit", "crédit", "fixed income", "high yield")),
+    ("Immobilier", ("immo", "real estate", "property", "scpi")),
+    ("Actions", ("equity", "actions", "msci", "emerging", "world")),
+)
+
+# Fonction d'origine mémorisée sur le module : à chaque rerun Streamlit, fx.line_meta
+# est déjà la version patchée par l'exécution précédente (chaîne d'appels sans fin).
+if not hasattr(fx, "_line_meta_origine"):
+    fx._line_meta_origine = fx.line_meta
+_line_meta_hard = fx._line_meta_origine
 
 
 def _sfx(t):
@@ -634,6 +663,15 @@ def _ccy(t):
     return "USD" if s in ("", ".TO", ".V") else _CCY_SFX.get(s, "EUR" if s in _EU_SFX else "USD")
 
 
+def _guess_factsheet_class(name: str | None, sector: str | None) -> str:
+    """Catégorie factsheet déduite du nom et du secteur (insensible à la casse)."""
+    text = f"{name or ''} {sector or ''}".casefold()
+    for cls, words in _FC_KEYWORDS:
+        if any(w in text for w in words):
+            return cls
+    return "Alternatif"
+
+
 def line_meta(t: str) -> dict:
     """Table assets d'abord, repli sur factsheet_export.line_meta (lignes historiques en dur)."""
     a = ASSETS.get(t)
@@ -641,14 +679,56 @@ def line_meta(t: str) -> dict:
         return _line_meta_hard(t)
     ac = a["asset_class"]
     sec = a["sector"] or {"Fund": "Fonds", "ETF": "ETF"}.get(ac, "Autre")
-    cls = _CLS.get(ac, "Alternatif")
-    if ac == "Fund" and sec.lower().startswith(("immo", "real estate")):
-        cls = "Immobilier"
+    if a.get("factsheet_class"):
+        cls = a["factsheet_class"]
+    elif t in TICKER_NAMES_HARD:
+        cls = _line_meta_hard(t)["cls"]  # ligne historique : catégorie inchangée
+    elif ac in ("Fund", None):
+        cls = _guess_factsheet_class(a["name"], a["sector"])
+    else:
+        cls = _CLS.get(ac, "Alternatif")
     return dict(cls=cls, region=a["region"] or _region(t), sector=sec,
                 ccy=a["currency"] or _ccy(t), kind=_KIND.get(ac, "Direct"))
 
 
 fx.line_meta = line_meta
+
+
+def backfill_names() -> None:
+    """Complète les noms manquants de l'allocation (un essai par ticker et par session)."""
+    tried = st.session_state.setdefault("_names_tried", set())
+    for s in st.session_state["alloc"]:
+        if s in ticker_names or s in tried:
+            continue
+        tried.add(s)
+        try:
+            name = fetch_asset_name(s)
+            if not name:
+                continue
+            ticker_names[s] = name
+            st.session_state["alloc_names"][s] = name
+            if s in ASSETS:
+                # Les champs non transmis (None) sont conservés par upsert_asset
+                asset_store.upsert_asset(s, name)
+            else:
+                # Nouvelle ligne : on fige les métadonnées actuelles pour ne pas reclasser l'actif
+                m = line_meta(s)
+                ac = {"Fonds": "Fund", "Overlay": "ETF", "Direct": "Equity"}.get(m.get("kind"))
+                asset_store.upsert_asset(s, name, asset_class=ac, region=m.get("region"),
+                                         sector=m.get("sector"), currency=m.get("ccy"),
+                                         factsheet_class=m.get("cls"))
+        except Exception:
+            continue  # silencieux : le ticker reste affiché, l'application continue
+
+
+# Noms exploitables uniquement : un « nom » égal au ticker ne doit masquer aucune autre source
+# Priorité croissante : noms en dur, session, table assets
+ticker_names = dict(TICKER_NAMES_HARD)
+for _src in (st.session_state["alloc_names"], {s: a["name"] for s, a in ASSETS.items()}):
+    ticker_names.update({s: n for s, n in _src.items() if not is_placeholder_name(n, s)})
+backfill_names()
+ASSETS = asset_store.all_assets()  # relu après persistance (utilisé par line_meta)
+TICKER_NAMES_ALL = {**ticker_names, **{t: m["name"] for t, m in OVERLAY_PROXIES.items()}}
 
 
 def check_symbol(sym: str) -> tuple[bool, str]:
@@ -664,7 +744,9 @@ def check_symbol(sym: str) -> tuple[bool, str]:
 
 
 def _meta_name(s):
-    return {"name": ticker_names.get(s) or st.session_state["alloc_names"].get(s, s)}
+    """Métadonnées complètes de la ligne (dont kind et cls) et nom d'affichage."""
+    name = ticker_names.get(s) or st.session_state["alloc_names"].get(s, s)
+    return {**line_meta(s), "name": name}
 
 
 def _load_profile():
@@ -688,6 +770,110 @@ def _save_profile():
     st.session_state["_flash"] = ("success", f"Profil « {n} » sauvegardé.")
 
 
+# =====================
+# Benchmark configurable : état de session et interface
+# =====================
+def _default_bench_alloc():
+    """Poids par défaut du benchmark, en %."""
+    return {t: round(w * 100, 2) for t, w in BENCHMARK_WEIGHTS.items()}
+
+
+def init_bench_state():
+    """Initialise le benchmark en session (sans écraser les choix de l'utilisateur)."""
+    st.session_state.setdefault("bench_alloc", _default_bench_alloc())
+
+
+def bench_name(ticker):
+    """Nom issu du catalogue, sinon nom connu de l'application, sinon ticker."""
+    meta = BENCHMARK_CATALOG.get(ticker)
+    return meta["nom"] if meta else TICKER_NAMES_ALL.get(ticker, ticker)
+
+
+def _clear_bench_widgets():
+    """Oublie l'état des champs de poids (préfixe distinct des « w_ » de l'allocation)."""
+    for k in [k for k in st.session_state if k.startswith("bench_w_")]:
+        del st.session_state[k]
+
+
+def _add_bench_component(ticker):
+    """Ajoute une composante à 0 % ; le poids est saisi ensuite."""
+    if ticker in st.session_state["bench_alloc"]:
+        st.session_state["_bench_flash"] = ("info", f"{ticker} figure déjà dans le benchmark.")
+        return
+    st.session_state["bench_alloc"][ticker] = 0.0
+
+
+def _add_bench_from_catalog():
+    ticker = st.session_state.get("bench_cat_sel", "—")
+    if ticker != "—":
+        _add_bench_component(ticker)
+    st.session_state["bench_cat_sel"] = "—"
+
+
+def _add_bench_free():
+    ticker = st.session_state.get("bench_free", "").strip().upper()
+    if not ticker:
+        return
+    ok, reason = check_symbol(ticker)
+    if not ok:
+        st.session_state["_bench_flash"] = ("error", f"{ticker} : {reason}.")
+        return
+    _add_bench_component(ticker)
+    st.session_state["bench_free"] = ""
+
+
+def _set_bench_weight(ticker):
+    st.session_state["bench_alloc"][ticker] = float(st.session_state[f"bench_w_{ticker}"])
+
+
+def _remove_bench_component(ticker):
+    st.session_state["bench_alloc"].pop(ticker, None)
+    st.session_state.pop(f"bench_w_{ticker}", None)
+
+
+def _reset_bench():
+    _clear_bench_widgets()
+    st.session_state["bench_alloc"] = _default_bench_alloc()
+
+
+def render_bench_editor():
+    """Éditeur du benchmark : ajout, pondération, suppression, total, réinitialisation."""
+    st.selectbox(
+        "Ajouter depuis le catalogue", ["—", *BENCHMARK_CATALOG], key="bench_cat_sel",
+        format_func=lambda t: t if t == "—" else f"{BENCHMARK_CATALOG[t]['nom']} · {t}",
+        on_change=_add_bench_from_catalog)
+    col_in, col_btn = st.columns([3, 1], vertical_alignment="bottom")
+    col_in.text_input("Ticker libre (Yahoo Finance)", key="bench_free", placeholder="ex. CW8.PA")
+    col_btn.button("Ajouter", key="bench_free_add", on_click=_add_bench_free,
+                   use_container_width=True)
+
+    flash = st.session_state.pop("_bench_flash", None)
+    if flash:
+        getattr(st, flash[0])(flash[1])
+
+    alloc = st.session_state["bench_alloc"]
+    for ticker, weight in alloc.items():
+        key = f"bench_w_{ticker}"
+        st.session_state.setdefault(key, float(weight))
+        c_name, c_weight, c_del = st.columns([3, 2, 0.7], vertical_alignment="center")
+        c_name.markdown(f"**{bench_name(ticker)}**  \n`{ticker}`")
+        c_weight.number_input(
+            f"Poids {ticker} (%)", min_value=0.0, max_value=100.0, step=0.1, format="%.2f",
+            key=key, on_change=_set_bench_weight, args=(ticker,), label_visibility="collapsed")
+        c_del.button("🗑", key=f"bench_del_{ticker}", on_click=_remove_bench_component,
+                     args=(ticker,), help=f"Retirer {ticker}")
+
+    total = sum(alloc.values())
+    st.markdown(f"**Total : {total:.2f} %**")
+    if total > 100 + 1e-9:
+        st.caption("Total supérieur à 100 % : poids normalisés à 100 % (pas de levier).")
+    elif 0 < total < 100 - 1e-9:
+        st.caption(f"Solde de {100 - total:.2f} % en liquidités (rendement 0 %).")
+    st.button("Réinitialiser le benchmark", on_click=_reset_bench, use_container_width=True)
+
+
+init_bench_state()
+
 # =====================================================================
 # SQUELETTE : zone d'alertes + onglets
 # =====================================================================
@@ -709,10 +895,13 @@ with tab_build:
                          on_change=_load_profile)
             st.text_input("Nom du profil", key="prof_name")
             st.button("Sauvegarder le profil courant", on_click=_save_profile, use_container_width=True)
+        with st.container(border=True):
+            st.markdown("##### Benchmark")
+            render_bench_editor()
     with col_b_r:
         with st.container(border=True):
             st.markdown("##### Allocation cible")
-            render_alloc_editor(_meta_name)
+            render_alloc_editor(_meta_name, store=asset_store)
 
 sync_alloc()
 
