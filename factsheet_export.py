@@ -49,6 +49,7 @@ from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.lib import colors
 from reportlab.lib.utils import ImageReader, simpleSplit
+from reportlab.pdfbase.pdfmetrics import stringWidth
 
 # ═════════════════════════════════════════════════════════
 # PARAMETRES EDITABLES
@@ -62,7 +63,24 @@ BENCH_META = {
     "TLT": ("Credit & Obligations", "Amerique du Nord"),
     "VNQ": ("Immobilier", "Amerique du Nord"),
     "EEM": ("Actions", "Marches emergents"),
+    "^GSPC": ("Actions", "Amerique du Nord"), "^FCHI": ("Actions", "Europe"),
+    "^GDAXI": ("Actions", "Europe"), "^STOXX50E": ("Actions", "Europe"),
 }
+
+# Libelles d'affichage optionnels (ticker -> libelle), completes par le parametre bench_labels
+BENCH_LABELS = {
+    "^GSPC": "S&P 500", "^FCHI": "CAC 40", "^GDAXI": "DAX", "^STOXX50E": "Euro Stoxx 50",
+}
+
+# Indices de prix : cours hors dividendes reinvestis (le DAX, de performance, n'en fait pas partie)
+PRICE_ONLY_INDICES = {"^GSPC", "^FCHI", "^STOXX50E"}
+
+# Nombre maximal de lignes du tableau benchmark en page 1
+BENCH_MAX_ROWS = 6
+
+# Suffixes de place Yahoo retires a l'affichage (BRK.B reste intact)
+EXCHANGE_SUFFIXES = (".PA", ".DE", ".AS", ".MI", ".MC", ".BR", ".LS", ".HE", ".F", ".SW", ".L",
+                     ".VI", ".CO", ".ST", ".OL", ".TO", ".V")
 
 # Metadonnees des lignes en direct : (zone, secteur, devise)
 STOCK_META = {
@@ -214,6 +232,7 @@ TX = {
     "bl_TLT": ("Oblig. US LT (TLT)", "US long-term bonds (TLT)"),
     "bl_VNQ": ("Immobilier US (VNQ)", "US real estate (VNQ)"),
     "bl_EEM": ("Émergents (EEM)", "Emerging markets (EEM)"),
+    "bench_others": ("Autres composantes ({n})", "Other components ({n})"),
     # colonne droite
     "sec_obj": ("ORIENTATION DE GESTION", "INVESTMENT OBJECTIVE"),
     "sec_perf": ("ÉVOLUTION DE LA PERFORMANCE (BASE 100)", "PERFORMANCE EVOLUTION (BASE 100)"),
@@ -324,17 +343,19 @@ TX = {
         "a limited number of positions."),
     "legal": (
         "Méthodologie : performances calculées à partir des cours ajustés (dividendes réinvestis) convertis en "
-        "EUR, {rebal}. Benchmark composé d'ETF cotés en USD "
-        "(IEV, SPY, TLT, VNQ, EEM), non convertis en EUR. Sharpe et alpha calculés avec un taux sans risque de "
-        "{rf}. Ce document est communiqué à titre informatif, ne constitue ni un conseil en investissement ni "
-        "une offre d'achat ou de vente. Les performances passées ne sont pas un indicateur fiable des "
-        "performances futures. Tout investissement comporte un risque de perte en capital.",
+        "EUR, {rebal}. Benchmark composé de : {bench}, chacun dans sa devise de cotation (non converti en EUR). "
+        "Sharpe et alpha calculés avec un taux sans risque de {rf}. Ce document est communiqué à titre "
+        "informatif, ne constitue ni un conseil en investissement ni une offre d'achat ou de vente. Les "
+        "performances passées ne sont pas un indicateur fiable des performances futures. Tout investissement "
+        "comporte un risque de perte en capital.",
         "Methodology: performance is computed from adjusted prices (dividends reinvested) converted to EUR, "
-        "{rebal}. The benchmark is made of USD-listed ETFs (IEV, SPY, "
-        "TLT, VNQ, EEM) and is not converted to EUR. Sharpe ratio and alpha use a risk-free rate of {rf}. This "
-        "document is provided for information only and is neither investment advice nor an offer to buy or "
-        "sell. Past performance is not a reliable indicator of future results. All investments carry a risk of "
-        "capital loss."),
+        "{rebal}. Benchmark components: {bench}, each in its quotation currency (not converted to EUR). Sharpe "
+        "ratio and alpha use a risk-free rate of {rf}. This document is provided for information only and is "
+        "neither investment advice nor an offer to buy or sell. Past performance is not a reliable indicator of "
+        "future results. All investments carry a risk of capital loss."),
+    "legal_price_only": (
+        "Indices de prix, hors dividendes réinvestis : {names}.",
+        "Price indices, excluding reinvested dividends: {names}."),
     "legal_rebal": ("avec rebalancement {freq} vers les poids cibles (dérive des poids entre deux dates) "
                     "et frais de transaction de {bps} bps par montant échangé",
                     "with {freq} rebalancing to target weights (weight drift between dates) "
@@ -614,9 +635,51 @@ PERIODS = [("1M", 30), ("3M", 91), ("YTD", None), ("1Y", 365),
 STAT_WINDOWS = [("1Y", 365), ("3Y", 3 * 365), ("5Y", 5 * 365), ("ITD", None)]
 
 
+def bench_label(ticker: str, labels=None) -> str:
+    """Libelle affiche : traduction connue, puis bench_labels / BENCH_LABELS, puis ticker nettoye."""
+    if f"bl_{ticker}" in TX:
+        return T(f"bl_{ticker}")
+    custom = {**BENCH_LABELS, **(labels or {})}.get(ticker)
+    if custom:
+        return custom
+    clean = ticker.replace("^", "")
+    for sfx in EXCHANGE_SUFFIXES:
+        if clean.upper().endswith(sfx):
+            return clean[:-len(sfx)]
+    return clean
+
+
+def _fit(txt: str, width: float, size: float = 6.6, font: str = "Helvetica") -> str:
+    """Tronque un libelle trop long pour sa cellule."""
+    if stringWidth(txt, font, size) <= width:
+        return txt
+    while txt and stringWidth(txt + "…", font, size) > width:
+        txt = txt[:-1]
+    return txt.rstrip() + "…"
+
+
+def _bench_rows(bench_weights: dict, labels, width: float) -> list:
+    """Lignes du tableau benchmark, plafonnees a BENCH_MAX_ROWS (liquidites comprises).
+
+    Au-dela, les plus petits poids sont regroupes : la section ne repousse pas le bas de page 1.
+    """
+    items = list(bench_weights.items())
+    rest = 100 - sum(v * 100 for _, v in items)
+    cash_rows = [[DL("Liquidites"), fpl(rest, 0)]] if rest > 0.5 else []
+    max_items = BENCH_MAX_ROWS - len(cash_rows)
+    others = []
+    if len(items) > max_items:
+        items = sorted(items, key=lambda kv: -kv[1])
+        items, others = items[:max_items - 1], items[max_items - 1:]
+    rows = [[_fit(bench_label(k, labels), width), fpl(v * 100, 0)] for k, v in items]
+    if others:
+        rows.append([T("bench_others", n=len(others)), fpl(sum(v for _, v in others) * 100, 0)])
+    return rows + cash_rows
+
+
 def build_context(port_idx, bench_idx, prices_eur, allocation, ticker_names,
                   weights, bench_weights, port_ret=None, excluded=None, rebal=None,
-                  overlay=None):
+                  overlay=None, bench_labels=None):
     # --- normalisation des index (tz, doublons, ordre) AVANT toute intersection
     port_idx = normalize_index(port_idx)
     bench_idx = normalize_index(bench_idx)
@@ -643,7 +706,8 @@ def build_context(port_idx, bench_idx, prices_eur, allocation, ticker_names,
     D = dict(port=port_idx, bench=bench_idx, rp=rp, rb=rb, first=first, last=last,
              days_total=days_total, prices=prices_eur, allocation=allocation,
              names=ticker_names, weights=weights, bench_weights=bench_weights or {},
-             excluded=list(excluded or []), rebal=rebal, overlay=overlay)
+             excluded=list(excluded or []), rebal=rebal, overlay=overlay,
+             bench_labels=dict(bench_labels or {}))
     D["as_of"] = _date(last)
     D["today"] = _date(pd.Timestamp(datetime.datetime.now()), with_time=True)
     D["inception"] = _date(first)
@@ -1108,11 +1172,7 @@ def _page1(c, D):
     yl -= GAP
 
     yl = _sec(c, ML, yl, T("sec_bench"), LW)
-    brow = [[T("bl_" + k) if ("bl_" + k) in TX else k, fpl(v * 100, 0)]
-            for k, v in D["bench_weights"].items()]
-    rest = 100 - sum(v * 100 for v in D["bench_weights"].values())
-    if rest > 0.5:
-        brow.append([DL("Liquidites"), fpl(rest, 0)])
+    brow = _bench_rows(D["bench_weights"], D["bench_labels"], LW - 16 * mm - 3.6 * mm)
     yl = _trows(c, ML, yl, brow, [LW - 16 * mm, 16 * mm], aligns=["left", "right"], rh=4.0 * mm, signed=False)
 
     # ---- colonne droite
@@ -1343,7 +1403,11 @@ def _page3(c, D):
                       bps=f"{D['rebal']['bps']:g}")
     else:
         rebal_txt = T("legal_rebal_none")
-    legal = T("legal", rf=fpl(RF * 100, 1), rebal=rebal_txt)
+    bench_txt = ", ".join(bench_label(k, D["bench_labels"]) for k in D["bench_weights"])
+    legal = T("legal", rf=fpl(RF * 100, 1), rebal=rebal_txt, bench=bench_txt)
+    price_only = [bench_label(k, D["bench_labels"]) for k in D["bench_weights"] if k in PRICE_ONLY_INDICES]
+    if price_only:
+        legal += " " + T("legal_price_only", names=", ".join(price_only))
     ov = D["overlay"]
     if ov and ov["active"]:
         tl = ov["tilts"]
@@ -1364,14 +1428,15 @@ def _page3(c, D):
 def generate_factsheet_pdf(port_idx, bench_idx, port_ret, allocation, ticker_names,
                            weights, prices_eur=None, bench_weights=None,
                            lang="fr", excluded=None, rebal=None,
-                           overlay=None) -> bytes:
+                           overlay=None, bench_labels=None) -> bytes:
     """Genere la factsheet. lang : "fr" (defaut) ou "en"."""
     lang = "en" if str(lang).lower().startswith("en") else "fr"
     previous = getattr(_L, "lang", None)
     _L.lang = lang
     try:
         D = build_context(port_idx, bench_idx, prices_eur, allocation, ticker_names,
-                          weights, bench_weights, port_ret, excluded, rebal, overlay)
+                          weights, bench_weights, port_ret, excluded, rebal, overlay,
+                          bench_labels)
         buf = io.BytesIO()
         c = rl_canvas.Canvas(buf, pagesize=A4)
         c.setTitle(f"Factsheet - {D['as_of']}")
@@ -1395,18 +1460,22 @@ def _build_cached(cache_key: str, lang: str, _payload: dict) -> bytes:
 
 def render_factsheet_section(port_idx, bench_idx, port_ret, allocation, ticker_names,
                              weights, prices_eur=None, bench_weights=None, excluded=None,
-                             rebal=None, overlay=None):
+                             rebal=None, overlay=None, bench_labels=None):
     """Deux boutons de telechargement (FR / EN). PDF generes en 1 clic, mis en cache 15 min."""
     st.divider()
     st.subheader(f"{TX['ui_title'][0]} / {TX['ui_title'][1]}")
     payload = dict(port_idx=port_idx, bench_idx=bench_idx, port_ret=port_ret,
                    allocation=allocation, ticker_names=ticker_names, weights=weights,
                    prices_eur=prices_eur, bench_weights=bench_weights, excluded=excluded,
-                   rebal=rebal, overlay=overlay)
+                   rebal=rebal, overlay=overlay, bench_labels=bench_labels)
     w_sig = ",".join(f"{t}:{float(w):.6f}" for t, w in weights.items())
     base_key = (f"{port_idx.index[-1]:%Y%m%d}-{float(port_idx.iloc[-1]):.6f}-{len(port_idx)}-"
                 f"{hash(w_sig)}-{'|'.join(excluded or [])}-"
                 f"{sorted((rebal or {}).items())}-{sorted((overlay or {}).items(), key=str)}")
+    # le benchmark fait partie de la cle : sans cela, l'ancien PDF reste servi pendant le TTL
+    bench_sig = (f"{sorted((bench_weights or {}).items())}-{sorted((bench_labels or {}).items())}-"
+                 f"{float(bench_idx.iloc[-1]):.6f}-{len(bench_idx)}")
+    base_key = f"{base_key}-{bench_sig}"
     today = datetime.date.today()
     col_fr, col_en = st.columns(2)
     for col, lang, label, bkey in (
