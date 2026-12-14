@@ -16,6 +16,9 @@ DDL_ASSETS = """CREATE TABLE IF NOT EXISTS assets (
   isin VARCHAR,
   active BOOLEAN DEFAULT TRUE,
   added_at TIMESTAMP DEFAULT now())"""
+# Catégorie factsheet (Actions, Credit & Obligations, Alternatif, Immobilier), distincte de
+# asset_class (classe Yahoo). Migration idempotente, rejouée à chaque démarrage.
+DDL_MIGRATE_FACTSHEET = "ALTER TABLE assets ADD COLUMN IF NOT EXISTS factsheet_class VARCHAR"
 DDL_PORTFOLIOS = """CREATE TABLE IF NOT EXISTS portfolios (
   name VARCHAR PRIMARY KEY,
   allocation_json VARCHAR NOT NULL,
@@ -25,7 +28,7 @@ DDL_PORTFOLIOS = """CREATE TABLE IF NOT EXISTS portfolios (
 # factsheet_export.line_meta (repli en dur) : la factsheet reste ainsi strictement identique.
 SEED: dict[str, dict] = {}
 
-_COLS = ("symbol", "name", "asset_class", "region", "sector", "currency", "isin")
+_COLS = ("symbol", "name", "asset_class", "region", "sector", "currency", "isin", "factsheet_class")
 
 
 def _norm(s) -> str:
@@ -55,6 +58,7 @@ class AssetStore:
     def ensure_schema(self) -> None:
         with self._lock:
             self._con.execute(DDL_ASSETS)
+            self._con.execute(DDL_MIGRATE_FACTSHEET)
             self._con.execute(DDL_PORTFOLIOS)
             if self._seed and self._con.execute("SELECT count(*) FROM assets").fetchone()[0] == 0:
                 self._con.executemany(
@@ -65,19 +69,20 @@ class AssetStore:
 
     def upsert_asset(self, symbol: str, name: str, **kw) -> None:
         row = (symbol.strip().upper(), name, kw.get("asset_class"), kw.get("region"), kw.get("sector"),
-               kw.get("currency"), kw.get("isin"), kw.get("active", True))
+               kw.get("currency"), kw.get("isin"), kw.get("active", True), kw.get("factsheet_class"))
         keep = ",".join(f"{c}=coalesce(excluded.{c}, assets.{c})"
-                        for c in ("asset_class", "region", "sector", "currency", "isin"))
+                        for c in ("asset_class", "region", "sector", "currency", "isin", "factsheet_class"))
         with self._lock:
             self._con.execute(
-                "INSERT INTO assets (symbol,name,asset_class,region,sector,currency,isin,active) "
-                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (symbol) DO UPDATE SET "
+                "INSERT INTO assets (symbol,name,asset_class,region,sector,currency,isin,active,factsheet_class) "
+                "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (symbol) DO UPDATE SET "
                 f"name=excluded.name,{keep},active=excluded.active", row)
 
     def all_assets(self) -> dict[str, dict]:
         with self._lock:
             cur = self._con.execute(
-                "SELECT symbol,name,asset_class,region,sector,currency,isin FROM assets WHERE active")
+                "SELECT symbol,name,asset_class,region,sector,currency,isin,factsheet_class "
+                "FROM assets WHERE active")
             return {r[0]: dict(zip(_COLS, r)) for r in cur.fetchall()}
 
     def search_local(self, query: str, limit: int = 20) -> list[dict]:
@@ -86,7 +91,7 @@ class AssetStore:
             return []
         with self._lock:
             cur = self._con.execute(
-                "SELECT symbol,name,asset_class,region,sector,currency,isin FROM assets "
+                "SELECT symbol,name,asset_class,region,sector,currency,isin,factsheet_class FROM assets "
                 "WHERE active AND (strip_accents(symbol) ILIKE ? OR strip_accents(name) ILIKE ? "
                 "OR strip_accents(coalesce(isin,'')) ILIKE ?)", [f"%{n}%"] * 3)
             rows = [dict(zip(_COLS, r)) for r in cur.fetchall()]
